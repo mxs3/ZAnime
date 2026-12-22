@@ -1,30 +1,40 @@
 async function searchResults(keyword) {
     try {
         const encodedKeyword = encodeURIComponent(keyword);
-        const searchUrl = `https://web.animerco.org/?s=${encodedKeyword}`;
+        const searchUrl = `https://jet.animerco.org/?s=${encodedKeyword}`;
+
         const response = await fetchv2(searchUrl);
         const responseText = await response.text();
 
         const results = [];
 
-        const itemRegex = /<div id="post-\d+" class="col-12[\s\S]*?<a href="([^"]+)" class="image[^"]*"[^>]*?data-src="([^"]+)"[^>]*?title="([^"]+)"[\s\S]*?<div class="info">/g;
+        const itemRegex = /<div id="post-\d+" class="[^"]*media-block[^"]*"[\s\S]*?<a href="([^"]+)" class="image[^"]*"[\s\S]*?data-src="([^"]+)"[^>]*?title="([^"]+)"[\s\S]*?<div class="info">/g;
+
         let match;
 
         while ((match = itemRegex.exec(responseText)) !== null) {
             const href = match[1].trim();
             const image = match[2].trim();
             const title = decodeHTMLEntities(match[3].trim());
-            results.push({ title, href, image });
+
+            results.push({
+                title,
+                href,
+                image
+            });
         }
 
         console.log(results);
         return JSON.stringify(results);
+
     } catch (error) {
         console.log('Fetch error in searchResults:', error);
-        return JSON.stringify([{ title: 'Error', image: '', href: '' }]);
+        return JSON.stringify([
+            { title: 'Error', image: '', href: '' }
+        ]);
     }
 }
-    
+  
 async function extractDetails(url) {
     try {
         const response = await fetchv2(url);
