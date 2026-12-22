@@ -144,240 +144,456 @@ async function extractEpisodes(url) {
 }
 
 
+
 async function extractStreamUrl(url) {
     const multiStreams = {
         streams: [],
         subtitles: null
     };
 
-    try {
-        console.log("Page URL received:", url);
+    const headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
+    };
 
-        const res = await fetchv2(url);
-        const html = await res.text();
+    const serverNames = [
+        'vidmoly',
+        'uqload',
+        'yourupload',
+        'mp4upload',
+        'streamwish',
+        'sfastwish',
+        'sibnet',
+        'megamax',
+        'ok',
+        'michi',
+        'mega'
+    ];
 
-        const servers = [
-            'mp4upload',
-            'yourupload',
-            'streamwish',
-            'sfastwish',
-            'sibnet',
-            'uqload',
-            'videas',
-            'megamax',
-            'dailymotion',
-            'ok',
-            'michi',
-            'mega',
-            'vidmoly'
+    function decodeHTML(text) {
+        return String(text || '')
+            .replace(/&amp;/g, '&')
+            .replace(/&quot;/g, '"')
+            .replace(/&#0*39;/g, "'")
+            .replace(/&#(\d+);/g, (_, n) =>
+                String.fromCharCode(Number(n)))
+            .replace(/&#x([0-9a-f]+);/gi, (_, n) =>
+                String.fromCharCode(parseInt(n, 16)));
+    }
+
+    function absoluteUrl(value, base) {
+        if (!value) return null;
+
+        value = decodeHTML(value)
+            .replace(/\\\//g, '/')
+            .replace(/\\u0026/g, '&')
+            .replace(/\\x26/g, '&')
+            .replace(/^['"]|['"]$/g, '');
+
+        if (/^(blob:|data:|javascript:)/i.test(value))
+            return null;
+
+        try {
+            return new URL(value, base).href;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function getVideoUrl(html, base) {
+        if (!html) return null;
+
+        const patterns = [
+            /sources\s*:\s*\[\s*\{[^}]*?file\s*:\s*["']([^"']+)["']/i,
+            /file\s*:\s*["']([^"']+\.(?:mp4|m3u8)(?:\?[^"']*)?)["']/i,
+            /["'](?:src|file|url|source)["']\s*:\s*["']([^"']+\.(?:mp4|m3u8)(?:\?[^"']*)?)["']/i,
+            /(?:src|file)\s*=\s*["']([^"']+\.(?:mp4|m3u8)(?:\?[^"']*)?)["']/i,
+            /https?:\\?\/\\?\/[^"'\\\s<>]+?\.(?:mp4|m3u8)(?:\?[^"'\\\s<>]*)?/i,
+            /["'](\/[^"']+\.(?:mp4|m3u8)(?:\?[^"']*)?)["']/i
         ];
 
-        const attributes = (tag) => {
-            const attrs = {};
-            const regex = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
-            let match;
+        for (const pattern of patterns) {
+            const match = html.match(pattern);
 
-            while ((match = regex.exec(tag)) !== null) {
-                attrs[match[1].toLowerCase()] =
-                    match[2] !== undefined ? match[2] :
-                    match[3] !== undefined ? match[3] :
-                    match[4] || '';
+            if (match && match[1]) {
+                const result = absoluteUrl(match[1], base);
+
+                if (result) return result;
             }
+        }
 
-            return attrs;
+        return null;
+    }
+
+    function getIframe(html, base) {
+        const patterns = [
+            /<iframe[^>]+src\s*=\s*["']([^"']+)["']/i,
+            /<iframe[^>]+data-src\s*=\s*["']([^"']+)["']/i,
+            /player\.src\s*\(\s*["']([^"']+)["']/i
+        ];
+
+        for (const pattern of patterns) {
+            const match = html.match(pattern);
+
+            if (match && match[1]) {
+                return absoluteUrl(match[1], base);
+            }
+        }
+
+        return null;
+    }
+
+    async function getPage(pageUrl, referer) {
+        const requestHeaders = {
+            ...headers,
+            Referer: referer || pageUrl
         };
 
-        const optionRegex = /<a\b[^>]*class\s*=\s*["'][^"']*\boption\b[^"']*["'][^>]*>[\s\S]*?<\/a>/gi;
-        const optionTags = html.match(optionRegex) || [];
+        const response = await fetchv2(pageUrl, requestHeaders);
 
-        const foundServers = [];
+        if (!response || response.status >= 400)
+            throw new Error('HTTP request failed');
 
-        for (const tag of optionTags) {
-            const attrs = attributes(tag);
+        return await response.text();
+    }
 
-            const serverMatch = tag.match(
-                /<span\b[^>]*class\s*=\s*["'][^"']*\bserver\b[^"']*["'][^>]*>([\s\S]*?)<\/span>/i
-            );
+    async function genericExtractor(embedUrl, server) {
+        let currentUrl = embedUrl;
+        let html = '';
 
-            if (!serverMatch) continue;
+        for (let depth = 0; depth < 4; depth++) {
+            html = await getPage(currentUrl, embedUrl);
 
-            const serverName = serverMatch[1]
-                .replace(/<[^>]*>/g, '')
-                .trim()
-                .toLowerCase()
-                .replace(/\s+/g, ' ');
+            const videoUrl = getVideoUrl(html, currentUrl);
 
-            const server = servers.find(name => {
-                return new RegExp(
-                    `(^|[^a-z0-9])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z0-9]|$)`,
-                    'i'
-                ).test(serverName);
-            });
-
-            if (!server) {
-                console.log("Unsupported server:", serverName);
-                continue;
+            if (videoUrl) {
+                console.log(`[${server}] Video URL found`);
+                return {
+                    url: videoUrl,
+                    headers: {
+                        ...headers,
+                        Referer: currentUrl
+                    }
+                };
             }
 
-            foundServers.push({
-                server: server,
-                title: serverName,
-                type: attrs['data-type'] || '',
-                post: attrs['data-post'] || '',
-                nume: attrs['data-nume'] || '',
-                nonce: attrs['data-nonce'] || '',
-                embedUrl: decodeHTMLEntities(
-                    attrs['data-embed-url'] || ''
-                )
+            const iframe = getIframe(html, currentUrl);
+
+            if (!iframe || iframe === currentUrl)
+                break;
+
+            console.log(`[${server}] Found nested iframe`);
+
+            currentUrl = iframe;
+        }
+
+        console.log(`[${server}] No direct video URL found`);
+
+        return null;
+    }
+
+    async function uqloadExtractor(embedUrl) {
+        const requestHeaders = {
+            ...headers,
+            Referer: embedUrl,
+            Origin: new URL(embedUrl).origin
+        };
+
+        const html = await getPage(embedUrl, embedUrl);
+
+        let videoUrl = getVideoUrl(html, embedUrl);
+
+        if (!videoUrl) {
+            videoUrl = await genericExtractor(embedUrl, 'uqload')
+                .then(result => result?.url || null);
+        }
+
+        return {
+            url: videoUrl,
+            headers: requestHeaders
+        };
+    }
+
+    async function streamwishExtractor(embedUrl) {
+        const html = await getPage(embedUrl, embedUrl);
+
+        let videoUrl = getVideoUrl(html, embedUrl);
+
+        if (!videoUrl) {
+            const scripts = extractScriptTags(html);
+
+            for (const script of scripts) {
+                if (!script.includes('eval(function'))
+                    continue;
+
+                try {
+                    const unpacked = unpack(script);
+                    videoUrl = getVideoUrl(unpacked, embedUrl);
+
+                    if (videoUrl) break;
+                } catch (_) {}
+            }
+        }
+
+        if (!videoUrl) {
+            const fallback = await genericExtractor(
+                embedUrl, 'streamwish'
+            );
+            videoUrl = fallback?.url || null;
+        }
+
+        return {
+            url: videoUrl,
+            headers: {
+                ...headers,
+                Referer: embedUrl
+            }
+        };
+    }
+
+    async function sibnetExtractor(embedUrl) {
+        const html = await getPage(embedUrl, embedUrl);
+
+        let match = html.match(
+            /player\.src\s*\(\s*\[\s*\{\s*src\s*:\s*["']([^"']+)/i
+        );
+
+        if (!match) {
+            match = html.match(
+                /(?:src|file)\s*:\s*["']([^"']+\.mp4[^"']*)["']/i
+            );
+        }
+
+        if (!match) {
+            return await genericExtractor(embedUrl, 'sibnet');
+        }
+
+        return {
+            url: absoluteUrl(
+                match[1],
+                'https://video.sibnet.ru'
+            ),
+            headers: {
+                ...headers,
+                Referer: 'https://video.sibnet.ru/'
+            }
+        };
+    }
+
+    async function youruploadExtractor(embedUrl) {
+        const html = await getPage(embedUrl, embedUrl);
+
+        let videoUrl = getVideoUrl(html, embedUrl);
+
+        if (!videoUrl) {
+            const fallback = await genericExtractor(
+                embedUrl, 'yourupload'
+            );
+            videoUrl = fallback?.url || null;
+        }
+
+        return {
+            url: videoUrl,
+            headers: {
+                ...headers,
+                Referer: embedUrl
+            }
+        };
+    }
+
+    async function mp4Extractor(embedUrl) {
+        const html = await getPage(embedUrl, embedUrl);
+
+        let videoUrl = extractMp4Script(html);
+
+        if (!videoUrl)
+            videoUrl = getVideoUrl(html, embedUrl);
+
+        if (!videoUrl) {
+            const fallback = await genericExtractor(
+                embedUrl, 'mp4upload'
+            );
+            videoUrl = fallback?.url || null;
+        }
+
+        return {
+            url: absoluteUrl(videoUrl, embedUrl),
+            headers: {
+                ...headers,
+                Referer: embedUrl
+            }
+        };
+    }
+
+    async function vidmolyExtractor(embedUrl) {
+        return await genericExtractor(embedUrl, 'vidmoly');
+    }
+
+    async function newServerExtractor(embedUrl, server) {
+        console.log(`[${server}] Starting generic extraction`);
+
+        return await genericExtractor(embedUrl, server);
+    }
+
+    try {
+        console.log('[JS] Page URL received:', url);
+
+        const pageResponse = await fetchv2(url, headers);
+        const html = await pageResponse.text();
+
+        const serverPattern =
+            /<a\b(?=[^>]*\bclass\s*=\s*["'][^"']*\boption\b[^"']*["'])(?=[^>]*\bdata-type\s*=\s*["']([^"']+)["'])(?=[^>]*\bdata-post\s*=\s*["']([^"']+)["'])(?=[^>]*\bdata-nume\s*=\s*["']([^"']+)["'])[^>]*>[\s\S]*?<span[^>]*class\s*=\s*["'][^"']*\bserver\b[^"']*["'][^>]*>\s*([^<]+)\s*<\/span>[\s\S]*?<\/a>/gi;
+
+        const servers = [];
+        let match;
+
+        while ((match = serverPattern.exec(html)) !== null) {
+            const server = match[4].trim().toLowerCase();
+
+            servers.push({
+                type: match[1],
+                post: match[2],
+                nume: match[3],
+                server
             });
         }
 
-        console.log("Found servers:", foundServers.length);
+        console.log('[JS] Found servers:', servers.length);
 
-        const processed = new Set();
+        const seen = new Set();
 
-        for (const item of foundServers) {
+        for (const item of servers) {
             const server = item.server;
 
-            const uniqueKey = item.embedUrl ||
-                `${server}_${item.post}_${item.nume}`;
+            if (seen.has(server)) continue;
+            seen.add(server);
 
-            if (processed.has(uniqueKey)) continue;
-            processed.add(uniqueKey);
+            if (!serverNames.includes(server)) {
+                console.log(`[JS] Unsupported server: ${server}`);
+                continue;
+            }
 
             try {
-                let embedUrl = item.embedUrl;
+                let embedUrl;
 
-                // الطريقة الجديدة: استخدام data-embed-url مباشرة
-                if (embedUrl) {
-                    console.log(`[${server}] Using direct embed URL`);
+                const body =
+                    `action=player_ajax&post=${encodeURIComponent(item.post)}` +
+                    `&nume=${encodeURIComponent(item.nume)}` +
+                    `&type=${encodeURIComponent(item.type)}`;
+
+                const ajaxHeaders = {
+                    ...headers,
+                    Origin: new URL(url).origin,
+                    Referer: url,
+                    'Content-Type':
+                        'application/x-www-form-urlencoded; charset=UTF-8',
+                    'X-Requested-With': 'XMLHttpRequest'
+                };
+
+                const ajaxResponse = await fetchv2(
+                    'https://web.animerco.org/wp-admin/admin-ajax.php',
+                    ajaxHeaders,
+                    'POST',
+                    body
+                );
+
+                const json = await ajaxResponse.json();
+
+                if (typeof json === 'string') {
+                    try {
+                        const parsed = JSON.parse(json);
+                        embedUrl = parsed.embed_url;
+                    } catch (_) {}
                 } else {
-                    // الطريقة القديمة: AJAX كحل احتياطي
-                    console.log(`[${server}] Trying old AJAX method`);
-
-                    const body =
-                        `action=player_ajax&post=${encodeURIComponent(item.post)}` +
-                        `&nume=${encodeURIComponent(item.nume)}` +
-                        `&type=${encodeURIComponent(item.type)}`;
-
-                    const headers = {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
-                        'Origin': 'https://jet.animerco.org',
-                        'Referer': url,
-                        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-                        'X-Requested-With': 'XMLHttpRequest'
-                    };
-
-                    const response = await fetchv2(
-                        "https://jet.animerco.org/wp-admin/admin-ajax.php",
-                        headers,
-                        'POST',
-                        body
-                    );
-
-                    const json = await response.json();
-
-                    if (json?.embed_url) {
-                        embedUrl = decodeHTMLEntities(json.embed_url);
-                    }
+                    embedUrl = json?.embed_url;
                 }
 
                 if (!embedUrl) {
-                    console.log(`[${server}] No embed URL found`);
+                    console.log(`[${server}] No embed URL`);
                     continue;
                 }
 
-                let streamData = null;
+                embedUrl = absoluteUrl(embedUrl, url);
 
-                try {
-                    // المشغلات القديمة التي لها Extractor خاص
-                    if (server === 'mp4upload') {
-                        streamData = await mp4Extractor(embedUrl);
+                if (!embedUrl) continue;
 
-                    } else if (server === 'yourupload') {
-                        streamData = await youruploadExtractor(embedUrl);
+                console.log(`[${server}] Using direct embed URL`);
 
-                    } else if (
-                        server === 'streamwish' ||
-                        server === 'sfastwish'
-                    ) {
-                        streamData = await streamwishExtractor(embedUrl);
+                let result = null;
 
-                    } else if (server === 'sibnet') {
-                        streamData = await sibnetExtractor(embedUrl);
+                switch (server) {
+                    case 'vidmoly':
+                        result = await vidmolyExtractor(embedUrl);
+                        break;
 
-                    } else if (server === 'uqload') {
-                        streamData = await uqloadExtractor(embedUrl);
-                    }
+                    case 'uqload':
+                        result = await uqloadExtractor(embedUrl);
+                        break;
 
-                    // المشغلات الجديدة أو التي لا يوجد لها Extractor خاص
-                    if (!streamData?.url) {
-                        streamData = await genericPlayerExtractor(
-                            embedUrl,
-                            server
+                    case 'yourupload':
+                        result = await youruploadExtractor(embedUrl);
+                        break;
+
+                    case 'mp4upload':
+                        result = await mp4Extractor(embedUrl);
+                        break;
+
+                    case 'streamwish':
+                    case 'sfastwish':
+                        result = await streamwishExtractor(embedUrl);
+                        break;
+
+                    case 'sibnet':
+                        result = await sibnetExtractor(embedUrl);
+                        break;
+
+                    default:
+                        result = await newServerExtractor(
+                            embedUrl, server
                         );
-                    }
+                        break;
+                }
 
-                    if (streamData?.url) {
-                        const alreadyAdded = multiStreams.streams.some(
-                            stream => stream.streamUrl === streamData.url
-                        );
+                if (result?.url &&
+                    /\.(mp4|m3u8)(?:[?#]|$)/i.test(result.url)) {
 
-                        if (!alreadyAdded) {
-                            multiStreams.streams.push({
-                                title: item.title,
-                                streamUrl: streamData.url,
-                                headers: streamData.headers || {
-                                    Referer: embedUrl
-                                },
-                                subtitles: null
-                            });
+                    if (!multiStreams.streams.some(
+                        stream => stream.streamUrl === result.url
+                    )) {
+                        multiStreams.streams.push({
+                            title: server,
+                            streamUrl: result.url,
+                            headers: result.headers || {
+                                ...headers,
+                                Referer: embedUrl
+                            },
+                            subtitles: null
+                        });
 
-                            console.log(
-                                `Successfully extracted ${server}:`,
-                                streamData.url
-                            );
-                        }
-                    } else {
                         console.log(
-                            `[${server}] No playable stream extracted`
+                            `[JS] Successfully extracted ${server}`
                         );
                     }
-
-                } catch (extractorError) {
-                    console.error(
-                        `Extractor error for ${server}:`,
-                        extractorError
+                } else {
+                    console.log(
+                        `[${server}] No playable stream extracted`
                     );
                 }
 
             } catch (error) {
                 console.error(
-                    `Error processing ${server}:`,
-                    error
+                    `[${server}] Extraction error:`, error
                 );
             }
         }
 
-        if (multiStreams.streams.length === 0) {
-            console.error(
-                "No valid streams were extracted from any provider"
-            );
-
-            return JSON.stringify({
-                streams: [],
-                subtitles: null
-            });
-        }
-
         console.log(
-            `Extracted ${multiStreams.streams.length} streams`
+            `[JS] Extracted ${multiStreams.streams.length} streams`
         );
 
         return JSON.stringify(multiStreams);
 
     } catch (error) {
-        console.error("Error in extractStreamUrl:", error);
+        console.error('[JS] extractStreamUrl error:', error);
 
         return JSON.stringify({
             streams: [],
@@ -386,500 +602,105 @@ async function extractStreamUrl(url) {
     }
 }
 
-
-// Extractor عام للمشغلات الجديدة
-async function genericPlayerExtractor(embedUrl, server) {
-    const headers = {
-        "Referer": embedUrl,
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
-    };
-
-    try {
-        const response = await fetchv2(embedUrl, headers);
-        const html = await response.text();
-
-        // البحث عن رابط فيديو مباشر
-        const directPatterns = [
-            /sources\s*:\s*\[\s*\{\s*file\s*:\s*["']([^"']+)["']/i,
-            /file\s*:\s*["']([^"']+\.(?:mp4|m3u8)(?:\?[^"']*)?)["']/i,
-            /src\s*:\s*["']([^"']+\.(?:mp4|m3u8)(?:\?[^"']*)?)["']/i,
-            /["'](https?:\\?\/\\?\/[^"' ]+\.(?:mp4|m3u8)(?:\?[^"' ]*)?)["']/i,
-            /<source[^>]+src\s*=\s*["']([^"']+)["']/i,
-            /<video[^>]+src\s*=\s*["']([^"']+)["']/i
-        ];
-
-        for (const pattern of directPatterns) {
-            const match = html.match(pattern);
-
-            if (match?.[1]) {
-                const videoUrl = decodeHTMLEntities(
-                    match[1]
-                ).replace(/\\\//g, '/');
-
-                if (/^https?:\/\//i.test(videoUrl)) {
-                    return {
-                        url: videoUrl,
-                        headers: headers
-                    };
-                }
-            }
-        }
-
-        // البحث عن iframe داخل صفحة المشغل
-        const iframeMatch = html.match(
-            /<iframe\b[^>]*src\s*=\s*["']([^"']+)["']/i
-        );
-
-        if (iframeMatch?.[1]) {
-            let iframeUrl = decodeHTMLEntities(iframeMatch[1]);
-
-            if (iframeUrl.startsWith('//')) {
-                iframeUrl = 'https:' + iframeUrl;
-            }
-
-            if (iframeUrl.startsWith('/')) {
-                const hostMatch = embedUrl.match(
-                    /^(https?:\/\/[^/]+)/
-                );
-
-                if (hostMatch) {
-                    iframeUrl = hostMatch[1] + iframeUrl;
-                }
-            }
-
-            if (/^https?:\/\//i.test(iframeUrl)) {
-                console.log(
-                    `[${server}] Found nested iframe:`,
-                    iframeUrl
-                );
-
-                // استخدام Extractor المعروف حسب عنوان المشغل الداخلي
-                const lowerUrl = iframeUrl.toLowerCase();
-
-                if (lowerUrl.includes('uqload')) {
-                    return await uqloadExtractor(iframeUrl);
-
-                } else if (
-                    lowerUrl.includes('streamwish') ||
-                    lowerUrl.includes('sfastwish')
-                ) {
-                    return await streamwishExtractor(iframeUrl);
-
-                } else if (lowerUrl.includes('sibnet')) {
-                    return await sibnetExtractor(iframeUrl);
-
-                } else if (lowerUrl.includes('yourupload')) {
-                    return await youruploadExtractor(iframeUrl);
-
-                } else if (lowerUrl.includes('mp4upload')) {
-                    return await mp4Extractor(iframeUrl);
-                }
-
-                // محاولة استخراج الفيديو من صفحة iframe
-                const iframeResponse = await fetchv2(
-                    iframeUrl,
-                    {
-                        "Referer": embedUrl,
-                        "User-Agent": headers["User-Agent"]
-                    }
-                );
-
-                const iframeHtml = await iframeResponse.text();
-
-                for (const pattern of directPatterns) {
-                    const match = iframeHtml.match(pattern);
-
-                    if (match?.[1]) {
-                        const videoUrl = decodeHTMLEntities(
-                            match[1]
-                        ).replace(/\\\//g, '/');
-
-                        if (/^https?:\/\//i.test(videoUrl)) {
-                            return {
-                                url: videoUrl,
-                                headers: {
-                                    "Referer": iframeUrl,
-                                    "User-Agent": headers["User-Agent"]
-                                }
-                            };
-                        }
-                    }
-                }
-            }
-        }
-
-        // محاولة البحث عن روابط m3u8 و mp4 داخل الصفحة
-        const allUrls = html.match(
-            /https?:\\?\/\\?\/[^"'\\\s<>]+?\.(?:m3u8|mp4)(?:\?[^"'\\\s<>]*)?/gi
-        ) || [];
-
-        for (const rawUrl of allUrls) {
-            const videoUrl = decodeHTMLEntities(
-                rawUrl
-            ).replace(/\\\//g, '/');
-
-            if (/^https?:\/\//i.test(videoUrl)) {
-                return {
-                    url: videoUrl,
-                    headers: headers
-                };
-            }
-        }
-
-        console.log(
-            `[${server}] Generic extractor could not find video URL`
-        );
-
-        return null;
-
-    } catch (error) {
-        console.error(
-            `[${server}] Generic extractor error:`,
-            error
-        );
-
-        return null;
-    }
-}
-
-
-async function uqloadExtractor(embedUrl) {
-    const headers = {
-        "Referer": embedUrl,
-        "Origin": "https://uqload.net"
-    };
-
-    const response = await fetchv2(embedUrl, headers);
-    const htmlText = await response.text();
-
-    const match = htmlText.match(
-        /sources:\s*\[\s*"([^"]+\.mp4)"\s*\]/
-    );
-
-    const videoSrc = match ? match[1] : '';
-
-    return {
-        url: videoSrc,
-        headers: headers
-    };
-}
-
-
-async function streamwishExtractor(embedUrl) {
-    const headers = {
-        "Referer": embedUrl,
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
-    };
-
-    try {
-        const response = await fetchv2(embedUrl, headers);
-        const html = await response.text();
-
-        const obfuscatedScript = html.match(
-            /<script[^>]*>\s*(eval\(function\(p,a,c,k,e,d.*?\)[\s\S]*?)<\/script>/
-        );
-
-        if (obfuscatedScript) {
-            const unpackedScript = unpack(obfuscatedScript[1]);
-
-            const m3u8Match = unpackedScript.match(
-                /file\s*:\s*["']([^"']+\.m3u8[^"']*)["']/
-            );
-
-            if (m3u8Match) {
-                return {
-                    url: m3u8Match[1],
-                    headers: headers
-                };
-            }
-        }
-
-        const directMatch = html.match(
-            /sources:\s*\[\s*\{\s*file:\s*["']([^"']+\.m3u8[^"']*)["']/
-        );
-
-        if (directMatch) {
-            return {
-                url: directMatch[1],
-                headers: headers
-            };
-        }
-
-        throw new Error("No m3u8 URL found");
-
-    } catch (error) {
-        console.error("StreamWish extractor error:", error);
-        return null;
-    }
-}
-
-
-async function sibnetExtractor(embedUrl) {
-    const headers = {
-        "Referer": "https://video.sibnet.ru"
-    };
-
-    try {
-        const response = await fetchv2(embedUrl, headers);
-        const html = await response.text();
-
-        const vidMatch = html.match(
-            /player\.src\(\[\{\s*src:\s*["']([^"']+)/
-        );
-
-        if (!vidMatch || !vidMatch[1]) {
-            throw new Error("video link not found");
-        }
-
-        let vidLink = vidMatch[1];
-
-        if (vidLink.startsWith('//')) {
-            vidLink = 'https:' + vidLink;
-        } else if (vidLink.startsWith('/')) {
-            vidLink = `https://video.sibnet.ru${vidLink}`;
-        }
-
-        console.log("[SibNet] Final video URL:", vidLink);
-
-        return {
-            url: vidLink,
-            headers: headers
-        };
-
-    } catch (error) {
-        console.error("SibNet extractor error:", error);
-        return null;
-    }
-}
-
-
-async function youruploadExtractor(embedUrl) {
-    const headers = {
-        "Referer": "https://www.yourupload.com/"
-    };
-
-    const response = await fetchv2(embedUrl, headers);
-    const html = await response.text();
-
-    const match = html.match(
-        /file\s*:\s*['"]([^'"]+\.mp4[^'"]*)['"]/
-    );
-
-    return {
-        url: match?.[1] || null,
-        headers: headers
-    };
-}
-
-
-async function mp4Extractor(url) {
-    const headers = {
-        "Referer": "https://mp4upload.com"
-    };
-
-    const response = await fetchv2(url, headers);
-    const htmlText = await response.text();
-
-    const streamUrl = extractMp4Script(htmlText);
-
-    return {
-        url: streamUrl,
-        headers: headers
-    };
-}
-
-
-function extractMp4Script(htmlText) {
+async function extractMp4Script(htmlText) {
     const scripts = extractScriptTags(htmlText);
 
-    let scriptContent = scripts.find(
-        script => script.includes('player.src')
-    );
+    for (const script of scripts) {
+        if (!script.includes('player.src'))
+            continue;
 
-    return scriptContent
-        ?.split(".src(")[1]
-        ?.split(")")[0]
-        ?.split("src:")[1]
-        ?.split('"')[1] || '';
+        const patterns = [
+            /player\.src\s*\(\s*\[\s*\{\s*src\s*:\s*["']([^"']+)/i,
+            /src\s*:\s*["']([^"']+\.mp4[^"']*)["']/i,
+            /file\s*:\s*["']([^"']+\.mp4[^"']*)["']/i
+        ];
+
+        for (const pattern of patterns) {
+            const match = script.match(pattern);
+
+            if (match) return match[1];
+        }
+    }
+
+    return '';
 }
 
-
 function extractScriptTags(html) {
-    const scriptRegex = /<script[^>]*>([\s\S]*?)<\/script>/gi;
     const scripts = [];
+    const regex = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
 
     let match;
 
-    while ((match = scriptRegex.exec(html)) !== null) {
+    while ((match = regex.exec(html)) !== null) {
         scripts.push(match[1]);
     }
 
     return scripts;
 }
 
-
-function decodeHTMLEntities(text) {
-    text = String(text || '');
-
-    text = text.replace(
-        /&#(\d+);/g,
-        (match, dec) => String.fromCharCode(dec)
-    );
-
-    text = text.replace(
-        /&#x([0-9a-f]+);/gi,
-        (match, hex) => String.fromCharCode(parseInt(hex, 16))
-    );
-
-    const entities = {
-        '&quot;': '"',
-        '&amp;': '&',
-        '&apos;': "'",
-        '&#039;': "'",
-        '&lt;': '<',
-        '&gt;': '>'
-    };
-
-    for (const entity in entities) {
-        text = text.replace(
-            new RegExp(
-                entity.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
-                'g'
-            ),
-            entities[entity]
-        );
-    }
-
-    return text;
-}
-
-
 class Unbaser {
     constructor(base) {
         this.ALPHABET = {
             62: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
-            95: "' !\"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~'",
+            95: "' !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
         };
 
         this.dictionary = {};
         this.base = base;
 
-        if (36 < base && base < 62) {
-            this.ALPHABET[base] = this.ALPHABET[base] ||
+        if (base > 36 && base < 62) {
+            this.ALPHABET[base] =
                 this.ALPHABET[62].substr(0, base);
         }
 
-        if (2 <= base && base <= 36) {
-            this.unbase = (value) => parseInt(value, base);
+        if (base >= 2 && base <= 36) {
+            this.unbase = value => parseInt(value, base);
         } else {
-            try {
-                [...this.ALPHABET[base]].forEach(
-                    (cipher, index) => {
-                        this.dictionary[cipher] = index;
-                    }
-                );
-            } catch (er) {
-                throw Error("Unsupported base encoding.");
-            }
+            if (!this.ALPHABET[base])
+                throw new Error('Unsupported base encoding');
 
-            this.unbase = this._dictunbaser;
+            [...this.ALPHABET[base]].forEach((char, index) => {
+                this.dictionary[char] = index;
+            });
+
+            this.unbase = this._dictunbaser.bind(this);
         }
     }
 
     _dictunbaser(value) {
-        let ret = 0;
+        let result = 0;
 
-        [...value].reverse().forEach((cipher, index) => {
-            ret = ret +
-                ((Math.pow(this.base, index)) *
-                this.dictionary[cipher]);
+        [...value].reverse().forEach((char, index) => {
+            result += Math.pow(this.base, index) *
+                (this.dictionary[char] || 0);
         });
 
-        return ret;
+        return result;
     }
 }
-
-
-function detect(source) {
-    return source.replace(" ", "").startsWith(
-        "eval(function(p,a,c,k,e,"
-    );
-}
-
 
 function unpack(source) {
-    let {
-        payload,
-        symtab,
-        radix,
-        count
-    } = _filterargs(source);
+    const regex =
+        /}\('(.*)',\s*(\d+|\[\]),\s*(\d+),\s*'(.*)'\.split\('\|'\)/s;
 
-    if (count != symtab.length) {
-        throw Error("Malformed p.a.c.k.e.r. symtab.");
-    }
+    const match = source.match(regex);
 
-    let unbase;
+    if (!match)
+        throw new Error('Invalid packed script');
 
-    try {
-        unbase = new Unbaser(radix);
-    } catch (e) {
-        throw Error("Unknown p.a.c.k.e.r. encoding.");
-    }
+    const payload = match[1];
+    const radix = parseInt(match[2]);
+    const count = parseInt(match[3]);
+    const symtab = match[4].split('|');
 
-    function lookup(match) {
-        const word = match;
-        let word2;
+    if (count !== symtab.length)
+        throw new Error('Malformed packed script');
 
-        if (radix == 1) {
-            word2 = symtab[parseInt(word)];
-        } else {
-            word2 = symtab[unbase.unbase(word)];
-        }
+    const unbaser = new Unbaser(radix);
 
-        return word2 || word;
-    }
+    return payload.replace(/\b\w+\b/g, word => {
+        const index = unbaser.unbase(word);
 
-    source = payload.replace(/\b\w+\b/g, lookup);
-
-    return _replacestrings(source);
-
-
-    function _filterargs(source) {
-        const juicers = [
-            /}\('(.*)', *(\d+|\[\]), *(\d+), *'(.*)'\.split\('\|'\), *(\d+), *(.*)\)\)/,
-            /}\('(.*)', *(\d+|\[\]), *(\d+), *'(.*)'\.split\('\|'\)/
-        ];
-
-        for (const juicer of juicers) {
-            const args = juicer.exec(source);
-
-            if (args) {
-                let a = args;
-
-                if (a[2] == "[]") {
-                }
-
-                try {
-                    return {
-                        payload: a[1],
-                        symtab: a[4].split("|"),
-                        radix: parseInt(a[2]),
-                        count: parseInt(a[3])
-                    };
-                } catch (ValueError) {
-                    throw Error("Corrupted p.a.c.k.e.r. data.");
-                }
-            }
-        }
-
-        throw Error(
-            "Could not make sense of p.a.c.k.e.r data (unexpected code structure)"
-        );
-    }
-
-
-    function _replacestrings(source) {
-        return source;
-    }
+        return symtab[index] || word;
+    });
 }
