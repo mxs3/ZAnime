@@ -6,13 +6,13 @@
         "icon": "",
         "url": "https://github.com/mxs3"
     },
-    "version": "1.0.2",
+    "version": "1.0.3",
     "language": "Arabic (SUB)",
     "streamType": "HLS",
     "quality": "1080p",
     "baseUrl": "https://mp4upload.com",
     "searchBaseUrl": "https://web.animerco.org/?s=%s",
-    "scriptUrl": "https://raw.githubusercontent.com/mxs3/ZAnime/refs/heads/main/animerco.js",
+    "scriptUrl": "https://raw.githubusercontent.com/mxs3/ZAnime/refs/heads/main/ZAnime.js",
     "type": "anime",
     "asyncJS": true
 }
