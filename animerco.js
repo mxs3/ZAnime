@@ -143,6 +143,7 @@ async function extractEpisodes(url) {
     }
 }
 
+
 async function extractStreamUrl(url) {
     const multiStreams = {
         streams: [],
@@ -151,84 +152,396 @@ async function extractStreamUrl(url) {
 
     try {
         console.log("Page URL received:", url);
+
         const res = await fetchv2(url);
         const html = await res.text();
-        const method = 'POST';
 
-        const servers = ['mp4upload', 'yourupload', 'streamwish', 'sfastwish', 'sibnet', 'uqload'];
-        
-        for (const server of servers) {
-            const regex = new RegExp(
-                `<a[^>]+class=['"][^'"]*option[^'"]*['"][^>]+data-type=['"]([^'"]+)['"][^>]+data-post=['"]([^'"]+)['"][^>]+data-nume=['"]([^'"]+)['"][^>]*>(?:(?!<span[^>]*class=['"]server['"]>).)*<span[^>]*class=['"]server['"]>\\s*${server}\\s*<\\/span>`,
-                "gi"
+        const servers = [
+            'mp4upload',
+            'yourupload',
+            'streamwish',
+            'sfastwish',
+            'sibnet',
+            'uqload',
+            'videas',
+            'megamax',
+            'dailymotion',
+            'ok',
+            'michi',
+            'mega',
+            'vidmoly'
+        ];
+
+        const attributes = (tag) => {
+            const attrs = {};
+            const regex = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
+            let match;
+
+            while ((match = regex.exec(tag)) !== null) {
+                attrs[match[1].toLowerCase()] =
+                    match[2] !== undefined ? match[2] :
+                    match[3] !== undefined ? match[3] :
+                    match[4] || '';
+            }
+
+            return attrs;
+        };
+
+        const optionRegex = /<a\b[^>]*class\s*=\s*["'][^"']*\boption\b[^"']*["'][^>]*>[\s\S]*?<\/a>/gi;
+        const optionTags = html.match(optionRegex) || [];
+
+        const foundServers = [];
+
+        for (const tag of optionTags) {
+            const attrs = attributes(tag);
+
+            const serverMatch = tag.match(
+                /<span\b[^>]*class\s*=\s*["'][^"']*\bserver\b[^"']*["'][^>]*>([\s\S]*?)<\/span>/i
             );
 
-            const matches = [...html.matchAll(regex)];
-            
-            for (const match of matches) {
-                const [_, type, post, nume] = match;
-                const body = `action=player_ajax&post=${post}&nume=${nume}&type=${type}`;
-                const headers = {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
-                    'Origin': 'https://web.animerco.org',
-                    'Referer': url,
-                };
+            if (!serverMatch) continue;
 
-                try {
-                    const response = await fetchv2("https://web.animerco.org/wp-admin/admin-ajax.php", headers, method, body);
+            const serverName = serverMatch[1]
+                .replace(/<[^>]*>/g, '')
+                .trim()
+                .toLowerCase()
+                .replace(/\s+/g, ' ');
+
+            const server = servers.find(name => {
+                return new RegExp(
+                    `(^|[^a-z0-9])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z0-9]|$)`,
+                    'i'
+                ).test(serverName);
+            });
+
+            if (!server) {
+                console.log("Unsupported server:", serverName);
+                continue;
+            }
+
+            foundServers.push({
+                server: server,
+                title: serverName,
+                type: attrs['data-type'] || '',
+                post: attrs['data-post'] || '',
+                nume: attrs['data-nume'] || '',
+                nonce: attrs['data-nonce'] || '',
+                embedUrl: decodeHTMLEntities(
+                    attrs['data-embed-url'] || ''
+                )
+            });
+        }
+
+        console.log("Found servers:", foundServers.length);
+
+        const processed = new Set();
+
+        for (const item of foundServers) {
+            const server = item.server;
+
+            const uniqueKey = item.embedUrl ||
+                `${server}_${item.post}_${item.nume}`;
+
+            if (processed.has(uniqueKey)) continue;
+            processed.add(uniqueKey);
+
+            try {
+                let embedUrl = item.embedUrl;
+
+                // الطريقة الجديدة: استخدام data-embed-url مباشرة
+                if (embedUrl) {
+                    console.log(`[${server}] Using direct embed URL`);
+                } else {
+                    // الطريقة القديمة: AJAX كحل احتياطي
+                    console.log(`[${server}] Trying old AJAX method`);
+
+                    const body =
+                        `action=player_ajax&post=${encodeURIComponent(item.post)}` +
+                        `&nume=${encodeURIComponent(item.nume)}` +
+                        `&type=${encodeURIComponent(item.type)}`;
+
+                    const headers = {
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
+                        'Origin': 'https://jet.animerco.org',
+                        'Referer': url,
+                        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                        'X-Requested-With': 'XMLHttpRequest'
+                    };
+
+                    const response = await fetchv2(
+                        "https://jet.animerco.org/wp-admin/admin-ajax.php",
+                        headers,
+                        'POST',
+                        body
+                    );
+
                     const json = await response.json();
 
-                    if (!json?.embed_url) {
-                        console.log(`No embed URL found for ${server}`);
-                        continue;
+                    if (json?.embed_url) {
+                        embedUrl = decodeHTMLEntities(json.embed_url);
+                    }
+                }
+
+                if (!embedUrl) {
+                    console.log(`[${server}] No embed URL found`);
+                    continue;
+                }
+
+                let streamData = null;
+
+                try {
+                    // المشغلات القديمة التي لها Extractor خاص
+                    if (server === 'mp4upload') {
+                        streamData = await mp4Extractor(embedUrl);
+
+                    } else if (server === 'yourupload') {
+                        streamData = await youruploadExtractor(embedUrl);
+
+                    } else if (
+                        server === 'streamwish' ||
+                        server === 'sfastwish'
+                    ) {
+                        streamData = await streamwishExtractor(embedUrl);
+
+                    } else if (server === 'sibnet') {
+                        streamData = await sibnetExtractor(embedUrl);
+
+                    } else if (server === 'uqload') {
+                        streamData = await uqloadExtractor(embedUrl);
                     }
 
-                    let streamData;
-                    try {
-                        if (server === 'mp4upload') {
-                            streamData = await mp4Extractor(json.embed_url);
-                        } else if (server === 'yourupload') {
-                            streamData = await youruploadExtractor(json.embed_url);
-                        } else if (server === 'streamwish' || server === 'sfastwish') {
-                            streamData = await streamwishExtractor(json.embed_url);
-                        } else if (server === 'sibnet') {
-                            streamData = await sibnetExtractor(json.embed_url);
-                        } else if (server === 'uqload') {
-                            streamData = await uqloadExtractor(json.embed_url);
-                        }
+                    // المشغلات الجديدة أو التي لا يوجد لها Extractor خاص
+                    if (!streamData?.url) {
+                        streamData = await genericPlayerExtractor(
+                            embedUrl,
+                            server
+                        );
+                    }
 
-                        if (streamData?.url) {
+                    if (streamData?.url) {
+                        const alreadyAdded = multiStreams.streams.some(
+                            stream => stream.streamUrl === streamData.url
+                        );
+
+                        if (!alreadyAdded) {
                             multiStreams.streams.push({
-                                title: server,
+                                title: item.title,
                                 streamUrl: streamData.url,
-                                headers: streamData.headers,
+                                headers: streamData.headers || {
+                                    Referer: embedUrl
+                                },
                                 subtitles: null
                             });
-                            console.log(`Successfully extracted ${server} stream: ${streamData.url}`);
-                        } else {
-                            console.log(`No stream URL found for ${server}`);
+
+                            console.log(
+                                `Successfully extracted ${server}:`,
+                                streamData.url
+                            );
                         }
-                    } catch (extractorError) {
-                        console.error(`Extractor error for ${server}:`, extractorError);
+                    } else {
+                        console.log(
+                            `[${server}] No playable stream extracted`
+                        );
                     }
-                } catch (error) {
-                    console.error(`Error processing ${server}:`, error);
+
+                } catch (extractorError) {
+                    console.error(
+                        `Extractor error for ${server}:`,
+                        extractorError
+                    );
                 }
+
+            } catch (error) {
+                console.error(
+                    `Error processing ${server}:`,
+                    error
+                );
             }
         }
 
         if (multiStreams.streams.length === 0) {
-            console.error("No valid streams were extracted from any provider");
-            return JSON.stringify({ streams: [], subtitles: null });
+            console.error(
+                "No valid streams were extracted from any provider"
+            );
+
+            return JSON.stringify({
+                streams: [],
+                subtitles: null
+            });
         }
 
-        console.log(`Extracted ${multiStreams.streams.length} streams`);
+        console.log(
+            `Extracted ${multiStreams.streams.length} streams`
+        );
+
         return JSON.stringify(multiStreams);
+
     } catch (error) {
         console.error("Error in extractStreamUrl:", error);
-        return JSON.stringify({ streams: [], subtitles: null });
+
+        return JSON.stringify({
+            streams: [],
+            subtitles: null
+        });
     }
 }
+
+
+// Extractor عام للمشغلات الجديدة
+async function genericPlayerExtractor(embedUrl, server) {
+    const headers = {
+        "Referer": embedUrl,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+    };
+
+    try {
+        const response = await fetchv2(embedUrl, headers);
+        const html = await response.text();
+
+        // البحث عن رابط فيديو مباشر
+        const directPatterns = [
+            /sources\s*:\s*\[\s*\{\s*file\s*:\s*["']([^"']+)["']/i,
+            /file\s*:\s*["']([^"']+\.(?:mp4|m3u8)(?:\?[^"']*)?)["']/i,
+            /src\s*:\s*["']([^"']+\.(?:mp4|m3u8)(?:\?[^"']*)?)["']/i,
+            /["'](https?:\\?\/\\?\/[^"' ]+\.(?:mp4|m3u8)(?:\?[^"' ]*)?)["']/i,
+            /<source[^>]+src\s*=\s*["']([^"']+)["']/i,
+            /<video[^>]+src\s*=\s*["']([^"']+)["']/i
+        ];
+
+        for (const pattern of directPatterns) {
+            const match = html.match(pattern);
+
+            if (match?.[1]) {
+                const videoUrl = decodeHTMLEntities(
+                    match[1]
+                ).replace(/\\\//g, '/');
+
+                if (/^https?:\/\//i.test(videoUrl)) {
+                    return {
+                        url: videoUrl,
+                        headers: headers
+                    };
+                }
+            }
+        }
+
+        // البحث عن iframe داخل صفحة المشغل
+        const iframeMatch = html.match(
+            /<iframe\b[^>]*src\s*=\s*["']([^"']+)["']/i
+        );
+
+        if (iframeMatch?.[1]) {
+            let iframeUrl = decodeHTMLEntities(iframeMatch[1]);
+
+            if (iframeUrl.startsWith('//')) {
+                iframeUrl = 'https:' + iframeUrl;
+            }
+
+            if (iframeUrl.startsWith('/')) {
+                const hostMatch = embedUrl.match(
+                    /^(https?:\/\/[^/]+)/
+                );
+
+                if (hostMatch) {
+                    iframeUrl = hostMatch[1] + iframeUrl;
+                }
+            }
+
+            if (/^https?:\/\//i.test(iframeUrl)) {
+                console.log(
+                    `[${server}] Found nested iframe:`,
+                    iframeUrl
+                );
+
+                // استخدام Extractor المعروف حسب عنوان المشغل الداخلي
+                const lowerUrl = iframeUrl.toLowerCase();
+
+                if (lowerUrl.includes('uqload')) {
+                    return await uqloadExtractor(iframeUrl);
+
+                } else if (
+                    lowerUrl.includes('streamwish') ||
+                    lowerUrl.includes('sfastwish')
+                ) {
+                    return await streamwishExtractor(iframeUrl);
+
+                } else if (lowerUrl.includes('sibnet')) {
+                    return await sibnetExtractor(iframeUrl);
+
+                } else if (lowerUrl.includes('yourupload')) {
+                    return await youruploadExtractor(iframeUrl);
+
+                } else if (lowerUrl.includes('mp4upload')) {
+                    return await mp4Extractor(iframeUrl);
+                }
+
+                // محاولة استخراج الفيديو من صفحة iframe
+                const iframeResponse = await fetchv2(
+                    iframeUrl,
+                    {
+                        "Referer": embedUrl,
+                        "User-Agent": headers["User-Agent"]
+                    }
+                );
+
+                const iframeHtml = await iframeResponse.text();
+
+                for (const pattern of directPatterns) {
+                    const match = iframeHtml.match(pattern);
+
+                    if (match?.[1]) {
+                        const videoUrl = decodeHTMLEntities(
+                            match[1]
+                        ).replace(/\\\//g, '/');
+
+                        if (/^https?:\/\//i.test(videoUrl)) {
+                            return {
+                                url: videoUrl,
+                                headers: {
+                                    "Referer": iframeUrl,
+                                    "User-Agent": headers["User-Agent"]
+                                }
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        // محاولة البحث عن روابط m3u8 و mp4 داخل الصفحة
+        const allUrls = html.match(
+            /https?:\\?\/\\?\/[^"'\\\s<>]+?\.(?:m3u8|mp4)(?:\?[^"'\\\s<>]*)?/gi
+        ) || [];
+
+        for (const rawUrl of allUrls) {
+            const videoUrl = decodeHTMLEntities(
+                rawUrl
+            ).replace(/\\\//g, '/');
+
+            if (/^https?:\/\//i.test(videoUrl)) {
+                return {
+                    url: videoUrl,
+                    headers: headers
+                };
+            }
+        }
+
+        console.log(
+            `[${server}] Generic extractor could not find video URL`
+        );
+
+        return null;
+
+    } catch (error) {
+        console.error(
+            `[${server}] Generic extractor error:`,
+            error
+        );
+
+        return null;
+    }
+}
+
 
 async function uqloadExtractor(embedUrl) {
     const headers = {
@@ -239,7 +552,10 @@ async function uqloadExtractor(embedUrl) {
     const response = await fetchv2(embedUrl, headers);
     const htmlText = await response.text();
 
-    const match = htmlText.match(/sources:\s*\[\s*"([^"]+\.mp4)"\s*\]/);
+    const match = htmlText.match(
+        /sources:\s*\[\s*"([^"]+\.mp4)"\s*\]/
+    );
+
     const videoSrc = match ? match[1] : '';
 
     return {
@@ -248,20 +564,28 @@ async function uqloadExtractor(embedUrl) {
     };
 }
 
+
 async function streamwishExtractor(embedUrl) {
-    const headers = { 
+    const headers = {
         "Referer": embedUrl,
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
     };
-    
+
     try {
         const response = await fetchv2(embedUrl, headers);
         const html = await response.text();
-        
-        const obfuscatedScript = html.match(/<script[^>]*>\s*(eval\(function\(p,a,c,k,e,d.*?\)[\s\S]*?)<\/script>/);
+
+        const obfuscatedScript = html.match(
+            /<script[^>]*>\s*(eval\(function\(p,a,c,k,e,d.*?\)[\s\S]*?)<\/script>/
+        );
+
         if (obfuscatedScript) {
             const unpackedScript = unpack(obfuscatedScript[1]);
-            const m3u8Match = unpackedScript.match(/file:"([^"]+\.m3u8)"/);
+
+            const m3u8Match = unpackedScript.match(
+                /file\s*:\s*["']([^"']+\.m3u8[^"']*)["']/
+            );
+
             if (m3u8Match) {
                 return {
                     url: m3u8Match[1],
@@ -269,105 +593,166 @@ async function streamwishExtractor(embedUrl) {
                 };
             }
         }
-        
-        const directMatch = html.match(/sources:\s*\[\{file:"([^"]+\.m3u8)"/);
+
+        const directMatch = html.match(
+            /sources:\s*\[\s*\{\s*file:\s*["']([^"']+\.m3u8[^"']*)["']/
+        );
+
         if (directMatch) {
             return {
                 url: directMatch[1],
                 headers: headers
             };
         }
-        
+
         throw new Error("No m3u8 URL found");
+
     } catch (error) {
         console.error("StreamWish extractor error:", error);
         return null;
     }
 }
 
+
 async function sibnetExtractor(embedUrl) {
-    const headers = { 
+    const headers = {
         "Referer": "https://video.sibnet.ru"
     };
-    
+
     try {
         const response = await fetchv2(embedUrl, headers);
         const html = await response.text();
-        
-        const vidMatch = html.match(/player.src\(\[\{src: \"([^\"]+)/);
+
+        const vidMatch = html.match(
+            /player\.src\(\[\{\s*src:\s*["']([^"']+)/
+        );
+
         if (!vidMatch || !vidMatch[1]) {
             throw new Error("video link not found");
         }
-        
-        const vidLink = `https://video.sibnet.ru${vidMatch[1]}`;
-        
+
+        let vidLink = vidMatch[1];
+
+        if (vidLink.startsWith('//')) {
+            vidLink = 'https:' + vidLink;
+        } else if (vidLink.startsWith('/')) {
+            vidLink = `https://video.sibnet.ru${vidLink}`;
+        }
+
         console.log("[SibNet] Final video URL:", vidLink);
 
         return {
             url: vidLink,
             headers: headers
         };
+
     } catch (error) {
         console.error("SibNet extractor error:", error);
         return null;
     }
 }
 
+
 async function youruploadExtractor(embedUrl) {
-    const headers = { "Referer": "https://www.yourupload.com/" };
+    const headers = {
+        "Referer": "https://www.yourupload.com/"
+    };
+
     const response = await fetchv2(embedUrl, headers);
     const html = await response.text();
-    const match = html.match(/file:\s*['"]([^'"]+\.mp4)['"]/);
+
+    const match = html.match(
+        /file\s*:\s*['"]([^'"]+\.mp4[^'"]*)['"]/
+    );
+
     return {
         url: match?.[1] || null,
         headers: headers
     };
 }
 
+
 async function mp4Extractor(url) {
-    const headers = { "Referer": "https://mp4upload.com" };
+    const headers = {
+        "Referer": "https://mp4upload.com"
+    };
+
     const response = await fetchv2(url, headers);
     const htmlText = await response.text();
+
     const streamUrl = extractMp4Script(htmlText);
+
     return {
         url: streamUrl,
         headers: headers
     };
 }
 
+
 function extractMp4Script(htmlText) {
     const scripts = extractScriptTags(htmlText);
-    let scriptContent = scripts.find(script => script.includes('player.src'));
-    return scriptContent?.split(".src(")[1]?.split(")")[0]?.split("src:")[1]?.split('"')[1] || '';
+
+    let scriptContent = scripts.find(
+        script => script.includes('player.src')
+    );
+
+    return scriptContent
+        ?.split(".src(")[1]
+        ?.split(")")[0]
+        ?.split("src:")[1]
+        ?.split('"')[1] || '';
 }
+
 
 function extractScriptTags(html) {
     const scriptRegex = /<script[^>]*>([\s\S]*?)<\/script>/gi;
     const scripts = [];
+
     let match;
+
     while ((match = scriptRegex.exec(html)) !== null) {
         scripts.push(match[1]);
     }
+
     return scripts;
 }
 
+
 function decodeHTMLEntities(text) {
-    text = text.replace(/&#(\d+);/g, (match, dec) => String.fromCharCode(dec));
-    
+    text = String(text || '');
+
+    text = text.replace(
+        /&#(\d+);/g,
+        (match, dec) => String.fromCharCode(dec)
+    );
+
+    text = text.replace(
+        /&#x([0-9a-f]+);/gi,
+        (match, hex) => String.fromCharCode(parseInt(hex, 16))
+    );
+
     const entities = {
         '&quot;': '"',
         '&amp;': '&',
         '&apos;': "'",
+        '&#039;': "'",
         '&lt;': '<',
         '&gt;': '>'
     };
-    
+
     for (const entity in entities) {
-        text = text.replace(new RegExp(entity, 'g'), entities[entity]);
+        text = text.replace(
+            new RegExp(
+                entity.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+                'g'
+            ),
+            entities[entity]
+        );
     }
 
     return text;
 }
+
 
 class Unbaser {
     constructor(base) {
@@ -375,91 +760,125 @@ class Unbaser {
             62: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
             95: "' !\"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~'",
         };
+
         this.dictionary = {};
         this.base = base;
+
         if (36 < base && base < 62) {
             this.ALPHABET[base] = this.ALPHABET[base] ||
                 this.ALPHABET[62].substr(0, base);
         }
+
         if (2 <= base && base <= 36) {
             this.unbase = (value) => parseInt(value, base);
-        }
-        else {
+        } else {
             try {
-                [...this.ALPHABET[base]].forEach((cipher, index) => {
-                    this.dictionary[cipher] = index;
-                });
-            }
-            catch (er) {
+                [...this.ALPHABET[base]].forEach(
+                    (cipher, index) => {
+                        this.dictionary[cipher] = index;
+                    }
+                );
+            } catch (er) {
                 throw Error("Unsupported base encoding.");
             }
+
             this.unbase = this._dictunbaser;
         }
     }
+
     _dictunbaser(value) {
         let ret = 0;
+
         [...value].reverse().forEach((cipher, index) => {
-            ret = ret + ((Math.pow(this.base, index)) * this.dictionary[cipher]);
+            ret = ret +
+                ((Math.pow(this.base, index)) *
+                this.dictionary[cipher]);
         });
+
         return ret;
     }
 }
 
+
 function detect(source) {
-    return source.replace(" ", "").startsWith("eval(function(p,a,c,k,e,");
+    return source.replace(" ", "").startsWith(
+        "eval(function(p,a,c,k,e,"
+    );
 }
 
+
 function unpack(source) {
-    let { payload, symtab, radix, count } = _filterargs(source);
+    let {
+        payload,
+        symtab,
+        radix,
+        count
+    } = _filterargs(source);
+
     if (count != symtab.length) {
         throw Error("Malformed p.a.c.k.e.r. symtab.");
     }
+
     let unbase;
+
     try {
         unbase = new Unbaser(radix);
-    }
-    catch (e) {
+    } catch (e) {
         throw Error("Unknown p.a.c.k.e.r. encoding.");
     }
+
     function lookup(match) {
         const word = match;
         let word2;
+
         if (radix == 1) {
             word2 = symtab[parseInt(word)];
-        }
-        else {
+        } else {
             word2 = symtab[unbase.unbase(word)];
         }
+
         return word2 || word;
     }
+
     source = payload.replace(/\b\w+\b/g, lookup);
+
     return _replacestrings(source);
+
+
     function _filterargs(source) {
         const juicers = [
             /}\('(.*)', *(\d+|\[\]), *(\d+), *'(.*)'\.split\('\|'\), *(\d+), *(.*)\)\)/,
-            /}\('(.*)', *(\d+|\[\]), *(\d+), *'(.*)'\.split\('\|'\)/,
+            /}\('(.*)', *(\d+|\[\]), *(\d+), *'(.*)'\.split\('\|'\)/
         ];
+
         for (const juicer of juicers) {
             const args = juicer.exec(source);
+
             if (args) {
                 let a = args;
+
                 if (a[2] == "[]") {
                 }
+
                 try {
                     return {
                         payload: a[1],
                         symtab: a[4].split("|"),
                         radix: parseInt(a[2]),
-                        count: parseInt(a[3]),
+                        count: parseInt(a[3])
                     };
-                }
-                catch (ValueError) {
+                } catch (ValueError) {
                     throw Error("Corrupted p.a.c.k.e.r. data.");
                 }
             }
         }
-        throw Error("Could not make sense of p.a.c.k.e.r data (unexpected code structure)");
+
+        throw Error(
+            "Could not make sense of p.a.c.k.e.r data (unexpected code structure)"
+        );
     }
+
+
     function _replacestrings(source) {
         return source;
     }
